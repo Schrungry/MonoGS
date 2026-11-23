@@ -1,0 +1,26 @@
+inherit_from: configs/live/ROS.yaml
+
+Results:
+  save_results: True
+  save_dir: ../.deployment/results
+  save_trj: False
+  use_gui: False
+  eval_rendering: False
+  use_wandb: False
+  publish_interval_sec: 1.0
+  max_cloud_points: 50000
+  max_trajectory_poses: 2000
+
+Dataset:
+  dataset_path: live/ROS/session
+  depth_model: ../.deployment/models/unidepth-v2-vitl14
+  startup_timeout: 120
+  frame_timeout: 30
+
+ROS_topics:
+  camera_topic: /camera/color/image_raw
+  camera_info_topic: /camera/color/camera_info
+  depth_topic: 'None'
+  # Multiply incoming depth values by this factor to obtain metres.
+  # 32FC1 metres: 1.0; 16UC1 millimetres: 0.001.
+  depth_scale: 1.0

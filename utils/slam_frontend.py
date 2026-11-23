@@ -1,4 +1,6 @@
 import time
+import json
+import os
 
 import numpy as np
 import torch
@@ -8,7 +10,6 @@ from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 from geometry_msgs.msg import PoseStamped, Quaternion
 from nav_msgs.msg import Path
-import struct
 from scipy.spatial.transform import Rotation as R
 
 from gaussian_splatting.gaussian_renderer import render
@@ -20,6 +21,7 @@ from utils.logging_utils import Log
 from utils.multiprocessing_utils import clone_obj
 from utils.pose_utils import update_pose
 from utils.slam_utils import get_loss_tracking, get_median_depth
+from utils.ros_utils import OPTICAL_TO_ROS, pack_xyz_rgb
 
 
 class FrontEnd(mp.Process):
@@ -52,6 +54,7 @@ class FrontEnd(mp.Process):
         self.cameras = dict()
         self.device = "cuda:0"
         self.pause = False
+        self._last_publication = 0.0
 
     def set_hyperparams(self):
         self.save_dir = self.config["Results"]["save_dir"]
@@ -324,7 +327,20 @@ class FrontEnd(mp.Process):
             torch.cuda.empty_cache()
 
     def publish_counter(self):
-        points, colors = self.gaussians.generate_pcd(self.config["Dataset"]["type"] == "ROS")
+        now = time.monotonic()
+        interval = float(self.config["Results"].get("publish_interval_sec", 0))
+        if now - self._last_publication < interval:
+            return
+        self._last_publication = now
+        # RViz needs positions and DC colours, not a full Gaussian PLY conversion.
+        points = self.gaussians.get_xyz.detach().cpu().numpy()
+        colors = 0.5 + 0.28209479177387814 * self.gaussians.get_features[:, 0].detach().cpu().numpy()
+        max_points = int(self.config["Results"].get("max_cloud_points", 0))
+        if max_points > 0 and len(points) > max_points:
+            indices = np.linspace(0, len(points) - 1, max_points, dtype=np.int64)
+            points, colors = points[indices], colors[indices]
+        if self.config["Dataset"]["type"] == "ROS":
+            points = points @ OPTICAL_TO_ROS[:3, :3].T
         cloud_msg = self.create_pointcloud2_msg(points, colors)
         self.cloud_pub.publish(cloud_msg)
         traj_msg = self.generate_trajectory_message(self.cameras, self.config["Dataset"]["type"] == "ROS")
@@ -348,20 +364,7 @@ class FrontEnd(mp.Process):
         msg.row_step = msg.point_step * msg.width
         msg.is_dense = True
         msg.is_bigendian = False
-        msg.data = []
-
-        for point, color in zip(points, colors):
-            # Scale colors to the range [0, 255] and clip them
-            color_scaled = np.clip(color * 255, 0, 255).astype(np.uint8)
-
-            # Pack the RGB color into a UINT32 value
-            rgb = (color_scaled[0] << 16) | (color_scaled[1] << 8) | color_scaled[2]
-
-            # Append the XYZ coordinates to msg.data
-            msg.data.extend(struct.pack('fff', *point))
-
-            # Append the packed RGB color to msg.data
-            msg.data.extend(struct.pack('<I', rgb))
+        msg.data = pack_xyz_rgb(points, colors)
             
         return msg
     
@@ -373,36 +376,25 @@ class FrontEnd(mp.Process):
     
     def generate_trajectory_message(self, cameras, is_ROS = False):
         trajectory_msg = Path()
+        trajectory_msg.header.stamp = self.node.get_clock().now().to_msg()
         trajectory_msg.header.frame_id = 'map'  # Change to your desired frame ID
 
-        for camera_id, camera in cameras.items():
+        camera_items = list(cameras.items())
+        max_poses = int(self.config["Results"].get("max_trajectory_poses", 0))
+        if max_poses > 0 and len(camera_items) > max_poses:
+            indices = np.linspace(0, len(camera_items) - 1, max_poses, dtype=np.int64)
+            camera_items = [camera_items[i] for i in indices]
+        for camera_id, camera in camera_items:
             pose_msg = PoseStamped()
             pose_msg.header.stamp = self.node.get_clock().now().to_msg()
             pose_msg.header.frame_id = 'map'  # Change to your desired frame ID
 
             # Move rotation matrix and translation vector to CPU
             transform = np.linalg.inv(self.gen_pose_matrix(camera.R, camera.T))
-            # Extract translation and rotation from transformation matrix
-            translation = transform[:3, 3]
-            rotation = transform[:3, :3]
-
-            # TODO: Need to validate if the frames are correct, seems slightly off
             if is_ROS:
-                # Transformation matrix from left-handed (x-left, z-forward) to right-handed (z-up, x-forward)
-                T_lh_to_rh = np.array([
-                [1, 0, 0, 0],
-                [0, 0, 1, 0],
-                [0, -1, 0, 0],
-                [0, 0, 0, 1]
-                ])
-                transform_rh = T_lh_to_rh @ transform 
-                # Convert from left-handed to right-handed coordinate system
-                translation_transformed = transform[:3, 3]
-
-                rotation_transformed = transform[:3, :3]
-            else:
-                translation_transformed = translation
-                rotation_transformed = rotation
+                transform = OPTICAL_TO_ROS @ transform
+            translation_transformed = transform[:3, 3]
+            rotation_transformed = transform[:3, :3]
 
             # Convert rotation matrix to quaternion
             quaternion = R.from_matrix(rotation_transformed).as_quat()
@@ -423,6 +415,28 @@ class FrontEnd(mp.Process):
             trajectory_msg.poses.append(pose_msg)
 
         return trajectory_msg
+
+    def save_snapshot(self):
+        if self.gaussians is None or not self.kf_indices:
+            return
+        if self.config["Dataset"]["type"] == "ROS":
+            os.makedirs(self.save_dir, exist_ok=True)
+            poses = []
+            with open(os.path.join(self.save_dir, "trajectory.tum"), "w") as output:
+                output.write("# timestamp tx ty tz qx qy qz qw; ROS map frame\n")
+                for frame_id, camera in self.cameras.items():
+                    transform = OPTICAL_TO_ROS @ np.linalg.inv(self.gen_pose_matrix(camera.R, camera.T))
+                    stamp = self.dataset.timestamps[frame_id]
+                    quaternion = R.from_matrix(transform[:3, :3]).as_quat()
+                    values = [stamp, *transform[:3, 3], *quaternion]
+                    output.write(" ".join(f"{value:.9f}" for value in values) + "\n")
+                    poses.append({"frame": frame_id, "timestamp": stamp, "T_map_camera": transform.tolist()})
+            with open(os.path.join(self.save_dir, "trajectory.json"), "w") as output:
+                json.dump(poses, output, indent=2)
+        else:
+            eval_ate(self.cameras, self.kf_indices, self.save_dir, 0, final=True, monocular=self.monocular)
+        # The PLY retains the original optical world coordinates and all Gaussian attributes.
+        save_gaussians(self.gaussians, self.save_dir, "final", final=True)
 
     def run(self):
         cur_frame_idx = 0
@@ -457,17 +471,7 @@ class FrontEnd(mp.Process):
                 tic.record()
                 if cur_frame_idx >= len(self.dataset):
                     if self.save_results:
-                        eval_ate(
-                            self.cameras,
-                            self.kf_indices,
-                            self.save_dir,
-                            0,
-                            final=True,
-                            monocular=self.monocular,
-                        )
-                        save_gaussians(
-                            self.gaussians, self.save_dir, "final", final=True
-                        )
+                        self.save_snapshot()
                     break
 
                 if self.requested_init:
@@ -506,14 +510,15 @@ class FrontEnd(mp.Process):
                 current_window_dict[self.current_window[0]] = self.current_window[1:]
                 keyframes = [self.cameras[kf_idx] for kf_idx in self.current_window]
 
-                self.q_main2vis.put(
-                    gui_utils.GaussianPacket(
-                        gaussians=clone_obj(self.gaussians),
-                        current_frame=viewpoint,
-                        keyframes=keyframes,
-                        kf_window=current_window_dict,
+                if self.config["Results"]["use_gui"]:
+                    self.q_main2vis.put(
+                        gui_utils.GaussianPacket(
+                            gaussians=clone_obj(self.gaussians),
+                            current_frame=viewpoint,
+                            keyframes=keyframes,
+                            kf_window=current_window_dict,
+                        )
                     )
-                )
 
                 if self.requested_keyframe > 0:
                     self.cleanup(cur_frame_idx)
@@ -572,6 +577,7 @@ class FrontEnd(mp.Process):
                 if (
                     self.save_results
                     and self.save_trj
+                    and self.config["Dataset"]["type"] != "ROS"
                     and create_kf
                     and len(self.kf_indices) % self.save_trj_kf_intv == 0
                 ):
@@ -603,6 +609,8 @@ class FrontEnd(mp.Process):
                 elif data[0] == "init":
                     self.sync_backend(data)
                     self.requested_init = False
+                    if self.config["Dataset"]["type"] == "ROS":
+                        self.publish_counter()
 
                 elif data[0] == "stop":
                     Log("Frontend Stopped.")

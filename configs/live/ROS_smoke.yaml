@@ -1,0 +1,16 @@
+# Finite synthetic RGB-D run to validate plumbing, not SLAM accuracy.
+inherit_from: configs/live/ROS_rgbd_headless.yaml
+Results:
+  save_dir: ../.deployment/smoke-results
+  publish_interval_sec: 0.0
+Dataset:
+  max_frames: 6
+  startup_timeout: 30
+  frame_timeout: 15
+Training:
+  init_itr_num: 10
+  init_gaussian_update: 100
+  tracking_itr_num: 3
+  mapping_itr_num: 3
+  kf_interval: 1
+  window_size: 3

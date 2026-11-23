@@ -8,9 +8,6 @@ import torch
 from evo.core import metrics, trajectory
 from evo.core.metrics import PoseRelation, Unit
 from evo.core.trajectory import PosePath3D, PoseTrajectory3D
-from evo.tools import plot
-from evo.tools.plot import PlotMode
-from evo.tools.settings import SETTINGS
 from matplotlib import pyplot as plt
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
@@ -23,6 +20,8 @@ from utils.logging_utils import Log
 
 
 def evaluate_evo(poses_gt, poses_est, plot_dir, label, monocular=False):
+    # Import plotting only for offline evaluation; live ROS has no ground truth.
+    from evo.tools import plot
     ## Plot
     traj_ref = PosePath3D(poses_se3=poses_gt)
     traj_est = PosePath3D(poses_se3=poses_est)

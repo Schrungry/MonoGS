@@ -18,11 +18,16 @@ except Exception:
     pass
 
 from unidepth.models import UniDepthV2
+from unidepth.utils.camera import Pinhole
 import rclpy
 from sensor_msgs.msg import Image as ROSImage, CameraInfo
 from cv_bridge import CvBridge, CvBridgeError
 import message_filters
 import threading
+import time
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.executors import ExternalShutdownException
+from utils.ros_utils import depth_to_metres
 
 class ReplicaParser:
     def __init__(self, input_folder):
@@ -568,10 +573,21 @@ class RealsenseDataset(BaseDataset):
 class ROSDataset(BaseDataset):
     def __init__(self, args, path, config):
         super().__init__(args, path, config)
+        self.num_imgs = int(config["Dataset"].get("max_frames", self.num_imgs))
+        self._frame_condition = threading.Condition()
+        self._frame_sequence = 0
+        self._consumed_sequence = -1
+        self._closed = False
+        self.timestamps = {}
+        self._timestamp = 0.0
         self.depth_model = None
         if self.config["ROS_topics"]["depth_topic"] == 'None' or self.config["ROS_topics"]["camera_info_topic"] == 'None':
-            self.depth_model = UniDepthV2.from_pretrained("lpiccinelli/unidepth-v2-vitl14")
+            self.depth_model = UniDepthV2.from_pretrained(
+                config["Dataset"].get("depth_model", "lpiccinelli/unidepth-v2-vitl14"),
+                strict=True,
+            )
             self.depth_model.to("cuda:0")
+            self.depth_model.eval()
         self.bridge = CvBridge()
         self.image = None
         self.image_received = False
@@ -590,25 +606,33 @@ class ROSDataset(BaseDataset):
         if self.config["ROS_topics"]["camera_info_topic"] != 'None':
             self.node.get_logger().info("Camera Info topic provided")
             self.disorted = None
-            self.cameraInfo_sub = self.node.create_subscription(CameraInfo, str(self.config["ROS_topics"]["camera_info_topic"]), self.cameraInfo_callback, 1)
+            self.cameraInfo_sub = self.node.create_subscription(CameraInfo, str(self.config["ROS_topics"]["camera_info_topic"]), self.cameraInfo_callback, qos_profile_sensor_data)
         else:
             self.node.get_logger().warn("Camera Info not provided, UniDepthV2 will estimate intrensics/parameters and assume image is not distorted!")
             self.disorted = False
         if self.config["ROS_topics"]["depth_topic"] == 'None':
-            self.image_sub = self.node.create_subscription(ROSImage, str(self.config["ROS_topics"]["camera_topic"]), self.image_callback, 1)
+            self.image_sub = self.node.create_subscription(ROSImage, str(self.config["ROS_topics"]["camera_topic"]), self.image_callback, qos_profile_sensor_data)
             self.node.get_logger().warn("Depth topic not provided, depth will be estimated by UniDepthV2!")
         else:
             # Create subscribers with message filters
-            self.image_sub = message_filters.Subscriber(self.node, ROSImage, str(self.config["ROS_topics"]["camera_topic"]))
-            self.depth_sub = message_filters.Subscriber(self.node, ROSImage, self.config["ROS_topics"]["depth_topic"])
+            self.image_sub = message_filters.Subscriber(self.node, ROSImage, str(self.config["ROS_topics"]["camera_topic"]), qos_profile=qos_profile_sensor_data)
+            self.depth_sub = message_filters.Subscriber(self.node, ROSImage, self.config["ROS_topics"]["depth_topic"], qos_profile=qos_profile_sensor_data)
             # Synchronize the topics
             self.ts = message_filters.ApproximateTimeSynchronizer([self.image_sub, self.depth_sub], queue_size = 1, slop = 0.1)
             self.ts.registerCallback(self.common_callback)
+        # Multiply the incoming depth by this value to obtain metres.
         self.depth_scale = float(self.config["ROS_topics"]['depth_scale'])
+        if not np.isfinite(self.depth_scale) or self.depth_scale <= 0:
+            raise ValueError("ROS_topics.depth_scale must be positive metres per depth unit")
         self.has_depth = True if self.config["Dataset"]["sensor_type"] == "depth" else False
         
+        startup_deadline = time.monotonic() + float(config["Dataset"].get("startup_timeout", 120))
         while self.__check_all_parameters__() or not self.image_received:
-            self.node.get_logger().warn("Waiting for camera to start and camera intrensics/parameters to get set....")
+            if not rclpy.ok():
+                raise InterruptedError("ROS shutdown while waiting for the camera")
+            if time.monotonic() >= startup_deadline:
+                raise TimeoutError("Camera startup timed out; check topics, bridge and QoS")
+            self.node.get_logger().warn("Waiting for camera images and intrinsics...", throttle_duration_sec=5)
             rclpy.spin_once(self.node, timeout_sec=0.1)
             if self.config["ROS_topics"]["camera_info_topic"] == 'None' and self.image is not None:
                 self.estimateIntrensics(self.image)
@@ -621,7 +645,7 @@ class ROSDataset(BaseDataset):
                 self.K, self.dist_coeffs, np.eye(3), self.K, (self.width, self.height), cv2.CV_32FC1
             )
         # Spin node in a separate thread
-        self.spin_thread = threading.Thread(target=self.spin)
+        self.spin_thread = threading.Thread(target=self.spin, daemon=True)
         self.spin_thread.start()
     
     def __check_all_parameters__(self):
@@ -653,33 +677,68 @@ class ROSDataset(BaseDataset):
         self.node.get_logger().info("Camera parameters set.")
 
     def image_callback(self, msg):
-        self.image_received = True
         try:
-            self.image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            self._store_frame(image, None, msg.header.stamp)
         except CvBridgeError as e:
             self.node.get_logger().error("Error: {}".format(e))
     
     def common_callback(self, image_msg, depth_msg):
-        self.image_received = True
         try:
-            self.image = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
-            self.depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+            image = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
+            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+            depth = depth_to_metres(depth, self.depth_scale)
+            self._store_frame(image, depth, image_msg.header.stamp)
         except CvBridgeError as e:
             self.node.get_logger().error("Error: {}".format(e))
 
+    def _store_frame(self, image, depth, stamp):
+        with self._frame_condition:
+            self.image, self.depth = image, depth
+            self._timestamp = stamp.sec + stamp.nanosec * 1e-9
+            self.image_received = True
+            self._frame_sequence += 1
+            self._frame_condition.notify_all()
+
     def spin(self):
-        while rclpy.ok():
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+        try:
+            while rclpy.ok() and not self._closed:
+                rclpy.spin_once(self.node, timeout_sec=0.1)
+        except ExternalShutdownException:
+            pass
+
+    def close(self):
+        with self._frame_condition:
+            self._closed = True
+            self._frame_condition.notify_all()
+        self.spin_thread.join(timeout=2)
+        self.node.destroy_node()
 
     def __getitem__(self, idx):
+        deadline = time.monotonic() + float(self.config["Dataset"].get("frame_timeout", 30))
+        with self._frame_condition:
+            while self._frame_sequence == self._consumed_sequence:
+                if self._closed or not rclpy.ok():
+                    raise InterruptedError("ROS camera stopped")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("No new camera frame; check camera and SSH tunnel")
+                self._frame_condition.wait(timeout=min(0.1, remaining))
+            image_bgr = self.image.copy()
+            depth = None if self.depth is None else self.depth.copy()
+            self.timestamps[idx] = self._timestamp
+            self._consumed_sequence = self._frame_sequence
         pose = torch.eye(4, device=self.device, dtype=self.dtype)
-        image = cv2.cvtColor(self.image, cv2.COLOR_BGR2RGB)
+        image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        if image.shape[:2] != (self.height, self.width):
+            raise ValueError("Image dimensions must match CameraInfo; update intrinsics after resizing")
         if self.config["ROS_topics"]["depth_topic"] == 'None':
             depth = self.generateDepth(image)
-        else:
-            depth = self.depth
+        elif depth.shape != image.shape[:2]:
+            raise ValueError("Depth must be aligned to RGB with identical dimensions")
         if self.disorted:
             image = cv2.remap(image, self.map1x, self.map1y, cv2.INTER_LINEAR)
+            depth = cv2.remap(depth, self.map1x, self.map1y, cv2.INTER_NEAREST)
         image = (
             torch.from_numpy(image / 255.0)
             .clamp(0.0, 1.0)
@@ -693,7 +752,7 @@ class ROSDataset(BaseDataset):
         rgb_image = torch.from_numpy(rgb).permute(2, 0, 1)
         intrensics = torch.from_numpy(self.K.astype(np.float32))
         if self.config["ROS_topics"]["camera_info_topic"] != 'None':
-            predictions = self.depth_model.infer(rgb_image, intrensics)
+            predictions = self.depth_model.infer(rgb_image, Pinhole(K=intrensics.unsqueeze(0)))
         else:
             predictions = self.depth_model.infer(rgb_image)
         depth = predictions["depth"]
@@ -704,7 +763,7 @@ class ROSDataset(BaseDataset):
     def estimateIntrensics(self, bgr):
         rgb_image = torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
         predictions = self.depth_model.infer(rgb_image)
-        self.K = predictions["K"].squeeze().cpu().numpy()
+        self.K = predictions["intrinsics"].squeeze().cpu().numpy()
         self.fx = self.K[0, 0]
         self.fy = self.K[1, 1]
         self.cx = self.K[0, 2]

@@ -1,0 +1,4 @@
+inherit_from: configs/live/ROS_headless.yaml
+ROS_topics:
+  depth_topic: /camera/aligned_depth_to_color/image_raw
+  depth_scale: 0.001

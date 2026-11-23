@@ -1,5 +1,6 @@
 import random
 import time
+import signal
 
 import torch
 import torch.multiprocessing as mp
@@ -365,6 +366,8 @@ class BackEnd(mp.Process):
         self.frontend_queue.put(msg)
 
     def run(self):
+        # The main process handles Ctrl+C and saves a snapshot before stopping us.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         while True:
             if self.backend_queue.empty():
                 if self.pause:

@@ -11,13 +11,14 @@ from munch import munchify
 
 import rclpy
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import Path
 
 import wandb
 from gaussian_splatting.scene.gaussian_model import GaussianModel
 from gaussian_splatting.utils.system_utils import mkdir_p
-from gui import gui_utils, slam_gui
+from gui import gui_utils
 from utils.config_utils import load_config
 from utils.dataset import load_dataset
 from utils.eval_utils import eval_ate, eval_rendering, save_gaussians
@@ -52,8 +53,6 @@ class SLAM:
         self.monocular = self.config["Dataset"]["sensor_type"] == "monocular"
         self.use_spherical_harmonics = self.config["Training"]["spherical_harmonics"]
         self.use_gui = self.config["Results"]["use_gui"]
-        if self.live_mode:
-            self.use_gui = True
         self.eval_rendering = self.config["Results"]["eval_rendering"]
 
         model_params.sh_degree = 3 if self.use_spherical_harmonics else 0
@@ -100,22 +99,38 @@ class SLAM:
 
         self.backend.set_hyperparams()
 
-        self.params_gui = gui_utils.ParamsGUI(
-            pipe=self.pipeline_params,
-            background=self.background,
-            gaussians=self.gaussians,
-            q_main2vis=q_main2vis,
-            q_vis2main=q_vis2main,
-        )
-
         backend_process = mp.Process(target=self.backend.run)
         if self.use_gui:
+            from gui import slam_gui
+
+            self.params_gui = gui_utils.ParamsGUI(
+                pipe=self.pipeline_params,
+                background=self.background,
+                gaussians=self.gaussians,
+                q_main2vis=q_main2vis,
+                q_vis2main=q_vis2main,
+            )
             gui_process = mp.Process(target=slam_gui.run, args=(self.params_gui,))
             gui_process.start()
             time.sleep(5)
 
         backend_process.start()
-        self.frontend.run()
+        try:
+            self.frontend.run()
+        except (KeyboardInterrupt, InterruptedError):
+            Log("Stopping SLAM and saving the latest frontend snapshot")
+            if self.frontend.save_results:
+                self.frontend.save_snapshot()
+        except BaseException:
+            backend_queue.put(["stop"])
+            backend_process.join(timeout=15)
+            if backend_process.is_alive():
+                backend_process.terminate()
+                backend_process.join()
+            raise
+        finally:
+            if hasattr(self.dataset, "close"):
+                self.dataset.close()
         backend_queue.put(["pause"])
 
         end.record()
@@ -210,6 +225,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description="Training script parameters")
     parser.add_argument("--config", type=str)
     parser.add_argument("--eval", action="store_true")
+    parser.add_argument("--headless", action="store_true", help="Disable the GUI, including live ROS mode")
 
     args = parser.parse_args(sys.argv[1:])
 
@@ -220,6 +236,11 @@ if __name__ == "__main__":
 
     config = load_config(args.config)
     save_dir = None
+
+    if args.headless:
+        config["Results"]["use_gui"] = False
+    if args.eval and config["Dataset"]["type"] == "ROS":
+        parser.error("--eval requires a dataset with ground-truth poses; omit it for live ROS input")
 
     if args.eval:
         Log("Running MonoGS in Evaluation Mode")
@@ -236,9 +257,10 @@ if __name__ == "__main__":
     if config["Results"]["save_results"]:
         mkdir_p(config["Results"]["save_dir"])
         current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-        path = config["Dataset"]["dataset_path"].split("/")
+        path = config["Dataset"].get("dataset_path", "live/ROS/session").split("/")
+        sequence_name = "_".join(path[-3:-1]) or config["Dataset"]["type"]
         save_dir = os.path.join(
-            config["Results"]["save_dir"], path[-3] + "_" + path[-2], current_datetime
+            config["Results"]["save_dir"], sequence_name, current_datetime
         )
         tmp = args.config
         tmp = tmp.split(".")[0]
@@ -255,12 +277,14 @@ if __name__ == "__main__":
         )
         wandb.define_metric("frame_idx")
         wandb.define_metric("ate*", step_metric="frame_idx")
-    rclpy.init()
+    # Keep ROS alive while the main process handles Ctrl+C and saves results.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     slam = SLAM(config, save_dir=save_dir)
 
     slam.run()
     wandb.finish()
 
     # All done
-    rclpy.shutdown()
+    if rclpy.ok():
+        rclpy.shutdown()
     Log("Done.")
