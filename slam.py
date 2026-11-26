@@ -24,6 +24,7 @@ from utils.dataset import load_dataset
 from utils.eval_utils import eval_ate, eval_rendering, save_gaussians
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import FakeQueue
+from utils.process_shutdown import shutdown_backend
 from utils.slam_backend import BackEnd
 from utils.slam_frontend import FrontEnd
 
@@ -99,7 +100,8 @@ class SLAM:
 
         self.backend.set_hyperparams()
 
-        backend_process = mp.Process(target=self.backend.run)
+        backend_released = mp.Event()
+        backend_process = mp.Process(target=self.backend.run, args=(backend_released,))
         if self.use_gui:
             from gui import slam_gui
 
@@ -116,101 +118,100 @@ class SLAM:
 
         backend_process.start()
         try:
-            self.frontend.run()
-        except (KeyboardInterrupt, InterruptedError):
-            Log("Stopping SLAM and saving the latest frontend snapshot")
-            if self.frontend.save_results:
-                self.frontend.save_snapshot()
-        except BaseException:
-            backend_queue.put(["stop"])
-            backend_process.join(timeout=15)
-            if backend_process.is_alive():
-                backend_process.terminate()
-                backend_process.join()
-            raise
+            try:
+                self.frontend.run()
+            except (KeyboardInterrupt, InterruptedError):
+                Log("Stopping SLAM and saving the latest frontend snapshot")
+                if self.frontend.save_results:
+                    self.frontend.save_snapshot()
+            finally:
+                if hasattr(self.dataset, "close"):
+                    self.dataset.close()
+            backend_queue.put(["pause"])
+
+            end.record()
+            torch.cuda.synchronize()
+            N_frames = len(self.frontend.cameras)
+            FPS = N_frames / (start.elapsed_time(end) * 0.001)
+            Log("Total time", start.elapsed_time(end) * 0.001, tag="Eval")
+            Log("Total FPS", N_frames / (start.elapsed_time(end) * 0.001), tag="Eval")
+
+            if self.eval_rendering:
+                self.gaussians = self.frontend.gaussians
+                kf_indices = self.frontend.kf_indices
+                ATE = eval_ate(
+                    self.frontend.cameras,
+                    self.frontend.kf_indices,
+                    self.save_dir,
+                    0,
+                    final=True,
+                    monocular=self.monocular,
+                )
+
+                rendering_result = eval_rendering(
+                    self.frontend.cameras,
+                    self.gaussians,
+                    self.dataset,
+                    self.save_dir,
+                    self.pipeline_params,
+                    self.background,
+                    kf_indices=kf_indices,
+                    iteration="before_opt",
+                )
+                columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
+                metrics_table = wandb.Table(columns=columns)
+                metrics_table.add_data(
+                    "Before",
+                    rendering_result["mean_psnr"],
+                    rendering_result["mean_ssim"],
+                    rendering_result["mean_lpips"],
+                    ATE,
+                    FPS,
+                )
+
+                # re-used the frontend queue to retrive the gaussians from the backend.
+                while not frontend_queue.empty():
+                    frontend_queue.get()
+                backend_queue.put(["color_refinement"])
+                while True:
+                    if frontend_queue.empty():
+                        time.sleep(0.01)
+                        continue
+                    data = frontend_queue.get()
+                    if data[0] == "sync_backend" and frontend_queue.empty():
+                        gaussians = data[1]
+                        self.gaussians = gaussians
+                        break
+
+                rendering_result = eval_rendering(
+                    self.frontend.cameras,
+                    self.gaussians,
+                    self.dataset,
+                    self.save_dir,
+                    self.pipeline_params,
+                    self.background,
+                    kf_indices=kf_indices,
+                    iteration="after_opt",
+                )
+                metrics_table.add_data(
+                    "After",
+                    rendering_result["mean_psnr"],
+                    rendering_result["mean_ssim"],
+                    rendering_result["mean_lpips"],
+                    ATE,
+                    FPS,
+                )
+                wandb.log({"Metrics": metrics_table})
+                save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
+
         finally:
-            if hasattr(self.dataset, "close"):
-                self.dataset.close()
-        backend_queue.put(["pause"])
-
-        end.record()
-        torch.cuda.synchronize()
-        # empty the frontend queue
-        N_frames = len(self.frontend.cameras)
-        FPS = N_frames / (start.elapsed_time(end) * 0.001)
-        Log("Total time", start.elapsed_time(end) * 0.001, tag="Eval")
-        Log("Total FPS", N_frames / (start.elapsed_time(end) * 0.001), tag="Eval")
-
-        if self.eval_rendering:
-            self.gaussians = self.frontend.gaussians
-            kf_indices = self.frontend.kf_indices
-            ATE = eval_ate(
-                self.frontend.cameras,
-                self.frontend.kf_indices,
-                self.save_dir,
-                0,
-                final=True,
-                monocular=self.monocular,
-            )
-
-            rendering_result = eval_rendering(
-                self.frontend.cameras,
-                self.gaussians,
-                self.dataset,
-                self.save_dir,
-                self.pipeline_params,
-                self.background,
-                kf_indices=kf_indices,
-                iteration="before_opt",
-            )
-            columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
-            metrics_table = wandb.Table(columns=columns)
-            metrics_table.add_data(
-                "Before",
-                rendering_result["mean_psnr"],
-                rendering_result["mean_ssim"],
-                rendering_result["mean_lpips"],
-                ATE,
-                FPS,
-            )
-
-            # re-used the frontend queue to retrive the gaussians from the backend.
-            while not frontend_queue.empty():
-                frontend_queue.get()
-            backend_queue.put(["color_refinement"])
-            while True:
-                if frontend_queue.empty():
-                    time.sleep(0.01)
-                    continue
-                data = frontend_queue.get()
-                if data[0] == "sync_backend" and frontend_queue.empty():
-                    gaussians = data[1]
-                    self.gaussians = gaussians
-                    break
-
-            rendering_result = eval_rendering(
-                self.frontend.cameras,
-                self.gaussians,
-                self.dataset,
-                self.save_dir,
-                self.pipeline_params,
-                self.background,
-                kf_indices=kf_indices,
-                iteration="after_opt",
-            )
-            metrics_table.add_data(
-                "After",
-                rendering_result["mean_psnr"],
-                rendering_result["mean_ssim"],
-                rendering_result["mean_lpips"],
-                ATE,
-                FPS,
-            )
-            wandb.log({"Metrics": metrics_table})
-            save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
-
-        backend_queue.put(["stop"])
-        backend_process.join()
+            frontend_error = sys.exc_info()[0] is not None
+            try:
+                shutdown_backend(backend_process, backend_queue, frontend_queue, backend_released)
+            except Exception as exc:
+                if not frontend_error:
+                    raise
+                Log(f"Backend cleanup failed while handling an earlier error: {exc}")
         Log("Backend stopped and joined the main thread")
         if self.use_gui:
             q_main2vis.put(gui_utils.GaussianPacket(finish=True))

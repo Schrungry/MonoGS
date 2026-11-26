@@ -10,6 +10,7 @@ from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import clone_obj
+from utils.process_shutdown import finish_backend
 from utils.pose_utils import update_pose
 from utils.slam_utils import get_loss_mapping
 
@@ -365,7 +366,7 @@ class BackEnd(mp.Process):
         msg = [tag, clone_obj(self.gaussians), self.occ_aware_visibility, keyframes]
         self.frontend_queue.put(msg)
 
-    def run(self):
+    def run(self, released):
         # The main process handles Ctrl+C and saves a snapshot before stopping us.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         while True:
@@ -478,8 +479,4 @@ class BackEnd(mp.Process):
                     self.push_to_frontend("keyframe")
                 else:
                     raise Exception("Unprocessed data", data)
-        while not self.backend_queue.empty():
-            self.backend_queue.get()
-        while not self.frontend_queue.empty():
-            self.frontend_queue.get()
-        return
+        finish_backend(self.frontend_queue, released)
