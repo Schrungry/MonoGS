@@ -18,8 +18,8 @@ Dataset:
   frame_timeout: 30
 
 ROS_topics:
-  camera_topic: /camera/color/image_raw
-  camera_info_topic: /camera/color/camera_info
+  camera_topic: /oakd/rgb/preview/image_raw
+  camera_info_topic: /oakd/rgb/preview/camera_info
   depth_topic: 'None'
   # Multiply incoming depth values by this factor to obtain metres.
   # 32FC1 metres: 1.0; 16UC1 millimetres: 0.001.
