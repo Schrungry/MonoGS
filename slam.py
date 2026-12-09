@@ -77,7 +77,9 @@ class SLAM:
         self.config["Results"]["save_dir"] = save_dir
         self.config["Training"]["monocular"] = self.monocular
 
-        self.frontend = FrontEnd(self.config, self.cloud_publisher, self.trajectory_publisher, self.node)
+        # The ROS dataset spins its node, including the /clock subscription in simulation.
+        clock_node = self.dataset.node if self.config["Dataset"]["type"] == "ROS" else self.node
+        self.frontend = FrontEnd(self.config, self.cloud_publisher, self.trajectory_publisher, clock_node)
         self.backend = BackEnd(self.config)
 
         self.frontend.dataset = self.dataset

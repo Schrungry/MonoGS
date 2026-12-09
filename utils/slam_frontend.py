@@ -368,11 +368,12 @@ class FrontEnd(mp.Process):
             
         return msg
     
-    def gen_pose_matrix(self, R, T):
+    def camera_pose(self, camera, is_ros=False):
         pose = np.eye(4)
-        pose[0:3, 0:3] = R.cpu().numpy()
-        pose[0:3, 3] = T.cpu().numpy()
-        return pose
+        pose[:3, :3] = camera.R.detach().cpu().numpy()
+        pose[:3, 3] = camera.T.detach().cpu().numpy()
+        camera_to_world = np.linalg.inv(pose)
+        return OPTICAL_TO_ROS @ camera_to_world if is_ros else camera_to_world
     
     def generate_trajectory_message(self, cameras, is_ROS = False):
         trajectory_msg = Path()
@@ -389,10 +390,7 @@ class FrontEnd(mp.Process):
             pose_msg.header.stamp = self.node.get_clock().now().to_msg()
             pose_msg.header.frame_id = 'map'  # Change to your desired frame ID
 
-            # Move rotation matrix and translation vector to CPU
-            transform = np.linalg.inv(self.gen_pose_matrix(camera.R, camera.T))
-            if is_ROS:
-                transform = OPTICAL_TO_ROS @ transform
+            transform = self.camera_pose(camera, is_ros=is_ROS)
             translation_transformed = transform[:3, 3]
             rotation_transformed = transform[:3, :3]
 
@@ -425,7 +423,7 @@ class FrontEnd(mp.Process):
             with open(os.path.join(self.save_dir, "trajectory.tum"), "w") as output:
                 output.write("# timestamp tx ty tz qx qy qz qw; ROS map frame\n")
                 for frame_id, camera in self.cameras.items():
-                    transform = OPTICAL_TO_ROS @ np.linalg.inv(self.gen_pose_matrix(camera.R, camera.T))
+                    transform = self.camera_pose(camera, is_ros=True)
                     stamp = self.dataset.timestamps[frame_id]
                     quaternion = R.from_matrix(transform[:3, :3]).as_quat()
                     values = [stamp, *transform[:3, 3], *quaternion]
@@ -440,6 +438,7 @@ class FrontEnd(mp.Process):
 
     def run(self):
         cur_frame_idx = 0
+        map_odom = getattr(self.dataset, "map_odom", None)
         projection_matrix = getProjectionMatrix2(
             znear=0.01,
             zfar=100.0,
@@ -494,6 +493,8 @@ class FrontEnd(mp.Process):
                 self.cameras[cur_frame_idx] = viewpoint
 
                 if self.reset:
+                    if map_odom is not None:
+                        map_odom.clear()
                     self.initialize(cur_frame_idx, viewpoint)
                     self.current_window.append(cur_frame_idx)
                     cur_frame_idx += 1
@@ -505,6 +506,10 @@ class FrontEnd(mp.Process):
 
                 # Tracking
                 render_pkg = self.tracking(cur_frame_idx, viewpoint)
+                if map_odom is not None:
+                    map_odom.update(
+                        self.dataset.frame_header, self.camera_pose(viewpoint, is_ros=True)
+                    )
 
                 current_window_dict = {}
                 current_window_dict[self.current_window[0]] = self.current_window[1:]
@@ -609,6 +614,9 @@ class FrontEnd(mp.Process):
                 elif data[0] == "init":
                     self.sync_backend(data)
                     self.requested_init = False
+                    if map_odom is not None:
+                        pose = self.camera_pose(self.cameras[cur_frame_idx - 1], is_ros=True)
+                        map_odom.update(self.dataset.frame_header, pose)
                     if self.config["Dataset"]["type"] == "ROS":
                         self.publish_counter()
 

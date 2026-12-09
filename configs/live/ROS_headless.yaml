@@ -17,6 +17,13 @@ Dataset:
   startup_timeout: 120
   frame_timeout: 30
 
+ROS_tf:
+  use_sim_time: True
+  publish_map_odom: True
+  odom_frame: odom
+  publish_rate_hz: 20.0
+  max_pose_age_sec: 3.0
+
 ROS_topics:
   camera_topic: /oakd/rgb/preview/image_raw
   camera_info_topic: /oakd/rgb/preview/camera_info

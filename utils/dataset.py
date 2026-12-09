@@ -27,6 +27,7 @@ import threading
 import time
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.executors import ExternalShutdownException
+from rclpy.parameter import Parameter
 from utils.ros_utils import depth_to_metres
 
 class ReplicaParser:
@@ -579,7 +580,8 @@ class ROSDataset(BaseDataset):
         self._consumed_sequence = -1
         self._closed = False
         self.timestamps = {}
-        self._timestamp = 0.0
+        self._image_header = None
+        self.frame_header = None
         self.depth_model = None
         if self.config["ROS_topics"]["depth_topic"] == 'None' or self.config["ROS_topics"]["camera_info_topic"] == 'None':
             self.depth_model = UniDepthV2.from_pretrained(
@@ -602,7 +604,18 @@ class ROSDataset(BaseDataset):
         self.fovx = None
         self.fovy = None
         self.dist_coeffs = None
-        self.node = rclpy.create_node("monoGS_dataloader")
+        tf_config = config.get("ROS_tf", {})
+        self.node = rclpy.create_node(
+            "monoGS_dataloader",
+            parameter_overrides=[
+                Parameter("use_sim_time", value=tf_config.get("use_sim_time", False))
+            ],
+        )
+        self.map_odom = None
+        if tf_config.get("publish_map_odom", False):
+            from utils.map_odom import MapOdomPublisher
+
+            self.map_odom = MapOdomPublisher(self.node, tf_config)
         if self.config["ROS_topics"]["camera_info_topic"] != 'None':
             self.node.get_logger().info("Camera Info topic provided")
             self.disorted = None
@@ -679,7 +692,7 @@ class ROSDataset(BaseDataset):
     def image_callback(self, msg):
         try:
             image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            self._store_frame(image, None, msg.header.stamp)
+            self._store_frame(image, None, msg.header)
         except CvBridgeError as e:
             self.node.get_logger().error("Error: {}".format(e))
     
@@ -688,14 +701,14 @@ class ROSDataset(BaseDataset):
             image = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
             depth = depth_to_metres(depth, self.depth_scale)
-            self._store_frame(image, depth, image_msg.header.stamp)
+            self._store_frame(image, depth, image_msg.header)
         except CvBridgeError as e:
             self.node.get_logger().error("Error: {}".format(e))
 
-    def _store_frame(self, image, depth, stamp):
+    def _store_frame(self, image, depth, header):
         with self._frame_condition:
             self.image, self.depth = image, depth
-            self._timestamp = stamp.sec + stamp.nanosec * 1e-9
+            self._image_header = header
             self.image_received = True
             self._frame_sequence += 1
             self._frame_condition.notify_all()
@@ -712,6 +725,8 @@ class ROSDataset(BaseDataset):
             self._closed = True
             self._frame_condition.notify_all()
         self.spin_thread.join(timeout=2)
+        if self.map_odom is not None:
+            self.map_odom.close()
         self.node.destroy_node()
 
     def __getitem__(self, idx):
@@ -726,7 +741,9 @@ class ROSDataset(BaseDataset):
                 self._frame_condition.wait(timeout=min(0.1, remaining))
             image_bgr = self.image.copy()
             depth = None if self.depth is None else self.depth.copy()
-            self.timestamps[idx] = self._timestamp
+            self.frame_header = self._image_header
+            stamp = self.frame_header.stamp
+            self.timestamps[idx] = stamp.sec + stamp.nanosec * 1e-9
             self._consumed_sequence = self._frame_sequence
         pose = torch.eye(4, device=self.device, dtype=self.dtype)
         image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
